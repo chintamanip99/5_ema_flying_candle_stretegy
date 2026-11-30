@@ -4,19 +4,27 @@ import time
 import math
 import datetime
 import traceback
+import threading
 from collections import deque
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 from fyers_apiv3.FyersWebsocket import data_ws
 from fyers_apiv3 import fyersModel
+from flask import Flask, request, jsonify
+from flask_cors import CORS, cross_origin
+
+
+app = Flask(__name__)
+CORS(app)
+
 
 # ================= CONFIG =================
 # Set these as environment variables instead of hardcoding:
 #   export FYERS_CLIENT_ID="XXXX-100"
 #   export FYERS_ACCESS_TOKEN="eyJ..."
 FYERS_CLIENT_ID = "IWVRS44JXD-100"
-FYERS_ACCESS_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOlsiZDoxIiwiZDoyIiwieDowIiwieDoxIl0sImF0X2hhc2giOiJnQUFBQUFCckRQVnBya2lBdEJld1hWNllfalBNUk5qQzlDeC1FbFFaZGxLR3A1LTU1MDJTVy1IdEd4VGlNUVVOYjhUa1I3bE10Mmo0NWd4OXV0RHd3VzJCZGZFbVdobjJ4S1ZVODRBVUVnV1hoWWo2cGZjNU9QND0iLCJkaXNwbGF5X25hbWUiOiIiLCJvbXMiOiJLMSIsImhzbV9rZXkiOiJhNTJmMDBhYTY4MWE0OGVkNTA5ZDc1MWI0NjcxMWUyMjAwNmNmNGZlY2VhYjU5MjQ2NDY4ZDljNCIsImlzRGRwaUVuYWJsZWQiOiJOIiwiaXNNdGZFbmFibGVkIjoiTiIsImZ5X2lkIjoiWUMwMzM4MyIsImFwcFR5cGUiOjEwMCwiZXhwIjoxNzk2MDg1MDAwLCJpYXQiOjE3OTYwMTEzNjksImlzcyI6ImFwaS5meWVycy5pbiIsIm5iZiI6MTc5NjAxMTM2OSwic3ViIjoiYWNjZXNzX3Rva2VuIn0.Mx7MO24BaKT23Bov_QCjfHZzXYN_ZO1oPWNBXHC0A2I"
+FYERS_ACCESS_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOlsiZDoxIiwiZDoyIiwieDowIiwieDoxIl0sImF0X2hhc2giOiJnQUFBQUFCckRXczZFc1QzOWFKclFtcXJuMzk5a1dNQ2c3SjQtbjV1OEdUMVUxYWVzclpVR2xGQ3BTSkdBWFVGYlRVc3FhSHM5MndRWFMyTjdJM1hHdTlqeDNSSWZBaVFqMmp0NVZMQjhwbTRwc1ZCNnByb0dOaz0iLCJkaXNwbGF5X25hbWUiOiIiLCJvbXMiOiJLMSIsImhzbV9rZXkiOiJhNTJmMDBhYTY4MWE0OGVkNTA5ZDc1MWI0NjcxMWUyMjAwNmNmNGZlY2VhYjU5MjQ2NDY4ZDljNCIsImlzRGRwaUVuYWJsZWQiOiJOIiwiaXNNdGZFbmFibGVkIjoiTiIsImZ5X2lkIjoiWUMwMzM4MyIsImFwcFR5cGUiOjEwMCwiZXhwIjoxNzk2MDg1MDAwLCJpYXQiOjE3OTYwNDE1MzAsImlzcyI6ImFwaS5meWVycy5pbiIsIm5iZiI6MTc5NjA0MTUzMCwic3ViIjoiYWNjZXNzX3Rva2VuIn0.wYZPsD1W8Y76Sfg65LY7Fhb9ZUSDq0dotwTigAwDN00"
 
 PAPER_TRADING = True
 
@@ -24,7 +32,7 @@ INSTRUMENT_KEY = "MCX:CRUDEOILM26DEC7800PE"
 INITIAL_CAPITAL = 100000
 BASE_LOT_SIZE = 10
 MAX_CAPITAL_UTILIZATION = 1.0
-RISK_REWARD_RATIO = 10          # 1:10
+RISK_REWARD_RATIO = 1          # 1:10
 EMA_PERIOD = 5
 TIMEFRAME_MINUTES = 1
 MIN_CANDLES_FOR_EMA = 20
@@ -412,6 +420,40 @@ def onclose(message):
     print(f"\n🔌 WS Closed: {message}")
 
 
+# ================= FLASK ENDPOINTS =================
+@app.route("/fetch_balance", methods=["GET"])
+@cross_origin()
+def fetch_balance():
+    resp = {
+        "balance": current_balance,
+        "paper_trading": PAPER_TRADING,
+        "initial_capital": INITIAL_CAPITAL,
+        "pnl": current_balance - INITIAL_CAPITAL,
+        "position": None,
+    }
+    if position is not None:
+        resp["position"] = {
+            "type": position["type"],
+            "entry_price": position["entry_price"],
+            "sl_price": position["sl_price"],
+            "target_price": position["target_price"],
+            "lots": position["lots"],
+            "shares": position["shares"],
+            "capital_used": position["capital_used"],
+            "entry_time": position["entry_time"].strftime("%Y-%m-%d %H:%M:%S"),
+            "order_id": position["order_id"],
+            "alert_high": position["alert_high"],
+            "alert_low": position["alert_low"],
+            "rr_ratio": position["rr_ratio"],
+            "status": position["status"],
+        }
+    return jsonify(resp)
+
+
+def run_flask():
+    app.run(host="0.0.0.0", port=5001, threaded=True, use_reloader=False)
+
+
 # ================= RESULTS =================
 def display_results():
     print("\n" + "=" * 80)
@@ -546,6 +588,11 @@ if __name__ == "__main__":
         sys.exit(1)
 
     if input("\nStart? (yes/no): ").strip().lower() in ("yes", "y"):
+        # Start Flask in a background daemon thread
+        flask_thread = threading.Thread(target=run_flask, daemon=True)
+        flask_thread.start()
+        print("🌐 Flask running on http://0.0.0.0:5001/fetch_balance")
+        # Start trading (blocks the main thread)
         start_live_trading()
     else:
         print("Cancelled.")
