@@ -12,14 +12,17 @@ from fyers_apiv3.FyersWebsocket import data_ws
 from fyers_apiv3 import fyersModel
 
 # ================= CONFIG =================
+# Set these as environment variables instead of hardcoding:
+#   export FYERS_CLIENT_ID="XXXX-100"
+#   export FYERS_ACCESS_TOKEN="eyJ..."
 FYERS_CLIENT_ID = "IWVRS44JXD-100"
 FYERS_ACCESS_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOlsiZDoxIiwiZDoyIiwieDowIiwieDoxIl0sImF0X2hhc2giOiJnQUFBQUFCckRQVnBya2lBdEJld1hWNllfalBNUk5qQzlDeC1FbFFaZGxLR3A1LTU1MDJTVy1IdEd4VGlNUVVOYjhUa1I3bE10Mmo0NWd4OXV0RHd3VzJCZGZFbVdobjJ4S1ZVODRBVUVnV1hoWWo2cGZjNU9QND0iLCJkaXNwbGF5X25hbWUiOiIiLCJvbXMiOiJLMSIsImhzbV9rZXkiOiJhNTJmMDBhYTY4MWE0OGVkNTA5ZDc1MWI0NjcxMWUyMjAwNmNmNGZlY2VhYjU5MjQ2NDY4ZDljNCIsImlzRGRwaUVuYWJsZWQiOiJOIiwiaXNNdGZFbmFibGVkIjoiTiIsImZ5X2lkIjoiWUMwMzM4MyIsImFwcFR5cGUiOjEwMCwiZXhwIjoxNzk2MDg1MDAwLCJpYXQiOjE3OTYwMTEzNjksImlzcyI6ImFwaS5meWVycy5pbiIsIm5iZiI6MTc5NjAxMTM2OSwic3ViIjoiYWNjZXNzX3Rva2VuIn0.Mx7MO24BaKT23Bov_QCjfHZzXYN_ZO1oPWNBXHC0A2I"
 
 PAPER_TRADING = True
 
-INSTRUMENT_KEY = "NSE:NIFTY26D0126100PE"
+INSTRUMENT_KEY = "MCX:CRUDEOILM26DEC7800PE"
 INITIAL_CAPITAL = 100000
-BASE_LOT_SIZE = 65
+BASE_LOT_SIZE = 10
 MAX_CAPITAL_UTILIZATION = 1.0
 RISK_REWARD_RATIO = 10          # 1:10
 EMA_PERIOD = 5
@@ -27,16 +30,11 @@ TIMEFRAME_MINUTES = 1
 MIN_CANDLES_FOR_EMA = 20
 ORDER_TYPE = "MARKET"
 PRODUCT_TYPE = "INTRADAY"
-BREAKOUT_BUFFER = 0.05          # same as backtest: alert_high + 0.05
+BREAKOUT_BUFFER = 0.05          # alert_high + 0.05
 
 VALID_TIMEFRAMES = (1, 2, 3, 5, 10, 15, 20, 30, 60)
-SESSION_START = datetime.time(9, 15)
 
 IST = ZoneInfo("Asia/Kolkata")
-ENTRY_START = datetime.time(9, 20)
-ENTRY_END = datetime.time(15, 15)
-SQUARE_OFF = datetime.time(15, 20)
-SESSION_END = datetime.time(15, 30)
 
 # ================= STATE =================
 completed_candles = deque(maxlen=500)
@@ -48,7 +46,6 @@ current_balance = INITIAL_CAPITAL
 fyers_ws = None
 fyers_auth = None
 last_price = None
-finished = False
 
 
 def now_ist():
@@ -56,8 +53,8 @@ def now_ist():
 
 
 def candle_start(dt):
-    base = dt.replace(hour=SESSION_START.hour, minute=SESSION_START.minute,
-                      second=0, microsecond=0)
+    """Floor dt to the timeframe, anchored at midnight (no session dependency)."""
+    base = dt.replace(hour=0, minute=0, second=0, microsecond=0)
     mins = int((dt - base).total_seconds() // 60)
     return base + datetime.timedelta(minutes=(mins // TIMEFRAME_MINUTES) * TIMEFRAME_MINUTES)
 
@@ -157,7 +154,7 @@ def check_pattern_on_candle(candle):
     """
     BULLISH alert on the LAST completed candle:
       - GREEN (close > open)
-      - high strictly BELOW EMA5 (high < EMA5, high not touching EMA)
+      - high strictly BELOW EMA5
     EMA5 includes this candle's close.
     SL = this candle's LOW.
     """
@@ -194,15 +191,8 @@ def alert_next_candle_ts():
     return alert_candle["timestamp"] + datetime.timedelta(minutes=TIMEFRAME_MINUTES)
 
 
-# ================= STEP 2: ENTRY (on candle CLOSE, like backtest) =================
+# ================= STEP 2: ENTRY (on candle CLOSE) =================
 def try_enter_on_candle_close(done):
-    """
-    Called when a candle JUST CLOSED (`done`).
-    If it is the immediate next candle after the alert, and its HIGH > alert HIGH,
-    enter LONG at alert_high + buffer.
-    SL  = alert LOW
-    Target = entry + RISK_REWARD_RATIO * (entry - SL)
-    """
     global alert_candle, position, current_balance
 
     if alert_candle is None or position is not None:
@@ -210,7 +200,6 @@ def try_enter_on_candle_close(done):
 
     # must be exactly the immediate next candle
     if done["timestamp"] != alert_next_candle_ts():
-        # stale alert -> expire
         print("   ⌛ Alert expired (not followed by immediate next candle).")
         alert_candle = None
         return
@@ -222,7 +211,6 @@ def try_enter_on_candle_close(done):
         alert_candle = None
         return
 
-    # --- entry on close of breakout candle ---
     entry = alert_candle["high"] + BREAKOUT_BUFFER
     sl = alert_candle["low"]
     risk = entry - sl
@@ -277,7 +265,7 @@ def try_enter_on_candle_close(done):
     print("✅ LONG position created.")
 
 
-# ================= EXIT (on candle CLOSE, like backtest) =================
+# ================= EXIT (on candle CLOSE) =================
 def close_position(exit_price, reason, now):
     global position, current_balance
 
@@ -310,13 +298,9 @@ def close_position(exit_price, reason, now):
 
 def check_exit_on_candle_close(done):
     """
-    Same logic as the backtest:
       - If candle HIGH >= target  -> exit at target
       - elif candle LOW  <= SL    -> exit at SL
-      (Target checked first, matching backtest)
     """
-    global position
-
     if position is None:
         return
     t = position
@@ -374,13 +358,13 @@ def onmessage(message):
                           f"O:{done['open']:.2f} H:{done['high']:.2f} "
                           f"L:{done['low']:.2f} C:{done['close']:.2f}")
 
-                    # 1) EXIT — check candle close (like backtest)
+                    # 1) EXIT
                     check_exit_on_candle_close(done)
 
-                    # 2) ENTRY — check if this closed candle is the breakout candle
+                    # 2) ENTRY
                     try_enter_on_candle_close(done)
 
-                    # 3) ALERT — detect fresh bullish alert on this closed candle
+                    # 3) ALERT
                     if position is None and alert_candle is None:
                         check_pattern_on_candle(done)
 
@@ -488,8 +472,8 @@ def save_results():
 def start_live_trading():
     global fyers_ws, fyers_auth
 
-    if not FYERS_ACCESS_TOKEN or FYERS_ACCESS_TOKEN == "PASTE_YOUR_FULL_ACCESS_TOKEN_HERE":
-        print("❌ FYERS_ACCESS_TOKEN not set.")
+    if not FYERS_ACCESS_TOKEN:
+        print("❌ FYERS_ACCESS_TOKEN not set. Run: export FYERS_ACCESS_TOKEN='your_token'")
         return
 
     fyers_auth = fyersModel.FyersModel(
@@ -498,7 +482,7 @@ def start_live_trading():
     )
 
     print("\n" + "=" * 80)
-    print("📊 FLYING CANDLE STRATEGY — BULLISH ONLY (candle-close logic)")
+    print("📊 FLYING CANDLE STRATEGY — BULLISH ONLY (candle-close logic, no time limits)")
     print("🔵 PAPER TRADING" if PAPER_TRADING else "🔴 REAL TRADING")
     print("=" * 80)
     print(f"  Timeframe: {TIMEFRAME_MINUTES}-minute candles")
@@ -506,8 +490,9 @@ def start_live_trading():
     print(f"  2) Entry: next CLOSED candle high breaks alert high → LONG @ alert_high + {BREAKOUT_BUFFER}")
     print("  3) SL   : alert candle LOW")
     print(f"  4) Target: entry + {RISK_REWARD_RATIO} × (entry − SL)  [1:{RISK_REWARD_RATIO}]")
-    print("  5) Exits checked on candle close (like backtest)")
-    print(f"  6) Capital ₹{INITIAL_CAPITAL:,} | Lot size {BASE_LOT_SIZE} | whole lots only")
+    print("  5) Exits checked on candle close")
+    print("  6) No session/entry/square-off time limits — stop with Ctrl+C")
+    print(f"  7) Capital ₹{INITIAL_CAPITAL:,} | Lot size {BASE_LOT_SIZE} | whole lots only")
     print("=" * 80)
 
     load_history()
@@ -528,14 +513,9 @@ def start_live_trading():
         print("\n🔌 Connecting...")
         fyers_ws.connect()
 
+        # Run until the user stops it (Ctrl+C)
         while True:
             time.sleep(1)
-            # Force square-off at EOD regardless of candle close
-            if position is not None and now_ist().time() >= SQUARE_OFF and last_price:
-                close_position(last_price, "INTRADAY_SQUARE_OFF", now_ist())
-            if now_ist().time() >= SESSION_END and position is None:
-                print("\n🔔 Session ended.")
-                break
 
     except KeyboardInterrupt:
         print("\n\n⏹️  Stopped by user")
