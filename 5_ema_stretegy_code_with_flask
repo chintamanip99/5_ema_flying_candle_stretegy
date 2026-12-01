@@ -20,25 +20,27 @@ CORS(app)
 
 
 # ================= CONFIG =================
-# Set these as environment variables instead of hardcoding:
+# Set these as environment variables (never hardcode the token):
 #   export FYERS_CLIENT_ID="XXXX-100"
 #   export FYERS_ACCESS_TOKEN="eyJ..."
 FYERS_CLIENT_ID = "IWVRS44JXD-100"
-FYERS_ACCESS_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOlsiZDoxIiwiZDoyIiwieDowIiwieDoxIl0sImF0X2hhc2giOiJnQUFBQUFCckRrMG9WaDZaemw2SnNDQlNVUVNfQkt4ZTNkZnVxX0FUSy1LeHRtLVZfby1CMVJjbUplS3J2UmctTnBIWE9PZ0JBS3d2S3plc3Nva3hiaVBpUTZOYTBqZHo3VFVkVFNMdVdqWWRMVGw2ZmxFTHNKOD0iLCJkaXNwbGF5X25hbWUiOiIiLCJvbXMiOiJLMSIsImhzbV9rZXkiOiIzZjJmYWM2ZmI1NjJjYmI4YTVhNDJmNDc2ZmE5ZWNlZDllMTRlZjJmYzVkNmMyMDdiMDg0ZjBkNiIsImlzRGRwaUVuYWJsZWQiOiJOIiwiaXNNdGZFbmFibGVkIjoiTiIsImZ5X2lkIjoiWUMwMzM4MyIsImFwcFR5cGUiOjEwMCwiZXhwIjoxNzk2MTcxNDAwLCJpYXQiOjE3OTYwOTkzNjgsImlzcyI6ImFwaS5meWVycy5pbiIsIm5iZiI6MTc5NjA5OTM2OCwic3ViIjoiYWNjZXNzX3Rva2VuIn0.EPlASUpD_z15ADXEnDXFao3KkxsS5V_bh1EN_H7ZsDg"
+FYERS_ACCESS_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOlsiZDoxIiwiZDoyIiwieDowIiwieDoxIl0sImF0X2hhc2giOiJnQUFBQUFCckRvRlZFOUp1TjFmbnJQVm5EVzRBWTYydGpxMW1yOXk0S1lQZVhxNHRWdGZSb0VqLUE3XzdMU1U2UUwxTHFLbG5pNV9VYVFCcVd0ZXlVdy1OYUVFTlFkWDE5MU9aSjFhZ2RlU1JDX3RuaE1VeTJBMD0iLCJkaXNwbGF5X25hbWUiOiIiLCJvbXMiOiJLMSIsImhzbV9rZXkiOiIzZjJmYWM2ZmI1NjJjYmI4YTVhNDJmNDc2ZmE5ZWNlZDllMTRlZjJmYzVkNmMyMDdiMDg0ZjBkNiIsImlzRGRwaUVuYWJsZWQiOiJOIiwiaXNNdGZFbmFibGVkIjoiTiIsImZ5X2lkIjoiWUMwMzM4MyIsImFwcFR5cGUiOjEwMCwiZXhwIjoxNzk2MTcxNDAwLCJpYXQiOjE3OTYxMTI3MjUsImlzcyI6ImFwaS5meWVycy5pbiIsIm5iZiI6MTc5NjExMjcyNSwic3ViIjoiYWNjZXNzX3Rva2VuIn0.pw_sNCe8FhdeSWT_WLtpQgzukUiHnhYr39SFepwbfA4"
+
 
 PAPER_TRADING = True
 
-INSTRUMENT_KEY = "NSE:NIFTY26D0826000CE"
+INSTRUMENT_KEY = "MCX:CRUDEOILM26DEC7700PE"
 INITIAL_CAPITAL = 100000
-BASE_LOT_SIZE = 65
+BASE_LOT_SIZE = 10
 MAX_CAPITAL_UTILIZATION = 1.0
-RISK_REWARD_RATIO = 1         # 1:10
+RISK_REWARD_RATIO = 3        # 1:3
 EMA_PERIOD = 5
-TIMEFRAME_MINUTES = 1
+TIMEFRAME_MINUTES = 5
 MIN_CANDLES_FOR_EMA = 20
 ORDER_TYPE = "MARKET"
 PRODUCT_TYPE = "INTRADAY"
-BREAKOUT_BUFFER = 0.05          # alert_high + 0.05
+BREAKOUT_BUFFER = 0.05          # entry triggers when price >= alert_high + 0.05
+EXIT_RETRY_SECONDS = 3          # wait before retrying a failed exit order
 
 VALID_TIMEFRAMES = (1, 2, 3, 5, 10, 15, 20, 30, 60)
 
@@ -54,6 +56,10 @@ current_balance = INITIAL_CAPITAL
 fyers_ws = None
 fyers_auth = None
 last_price = None
+
+state_lock = threading.RLock()   # protects position / balance / exit state
+exiting = False                  # True while an exit order is being processed
+last_exit_attempt = 0.0          # time of last failed exit attempt
 
 
 def now_ist():
@@ -189,7 +195,8 @@ def check_pattern_on_candle(candle):
         print(f"   O={candle['open']:.2f} H={candle['high']:.2f} "
               f"L={candle['low']:.2f} C={candle['close']:.2f}")
         print(f"   EMA5={ema5:.2f} (gap to high = {ema5 - candle['high']:.2f})")
-        print(f"   ⏰ Only the NEXT candle may break {candle['high']:.2f}")
+        print(f"   ⏰ Only the NEXT candle may break {candle['high']:.2f} "
+              f"(entry on live tick >= {candle['high'] + BREAKOUT_BUFFER:.2f})")
         print(f"   🛑 SL = alert low {candle['low']:.2f}")
         return True
     return False
@@ -199,46 +206,51 @@ def alert_next_candle_ts():
     return alert_candle["timestamp"] + datetime.timedelta(minutes=TIMEFRAME_MINUTES)
 
 
-# ================= STEP 2: ENTRY (on candle CLOSE) =================
-def try_enter_on_candle_close(done):
-    global alert_candle, position, current_balance
+# ================= STEP 2: ENTRY (LIVE TICK) =================
+def check_entry_on_tick(price, candle_ts):
+    """
+    Called on EVERY websocket tick.
+    Enters LONG immediately when the live price breaks the alert candle's high
+    (alert_high + BREAKOUT_BUFFER) during the IMMEDIATE next candle.
+    Does NOT wait for that candle to close.
+    """
+    global alert_candle, position
 
     if alert_candle is None or position is not None:
         return
 
-    # must be exactly the immediate next candle
-    if done["timestamp"] != alert_next_candle_ts():
-        print("   ⌛ Alert expired (not followed by immediate next candle).")
+    # Only the immediate next candle is allowed to trigger the entry
+    if candle_ts != alert_next_candle_ts():
+        print("\n   ⌛ Alert expired (not the immediate next candle).")
         alert_candle = None
         return
 
-    # breakout must have happened within the candle
-    if done["high"] <= alert_candle["high"]:
-        print(f"   ⌛ Alert expired (next candle high {done['high']:.2f} "
-              f"did not break {alert_candle['high']:.2f}).")
-        alert_candle = None
+    trigger = alert_candle["high"] + BREAKOUT_BUFFER
+    if price < trigger:
         return
 
-    entry = alert_candle["high"] + BREAKOUT_BUFFER
+    # ---- Breakout happened on this tick: enter at the live price ----
+    entry = price
     sl = alert_candle["low"]
     risk = entry - sl
     if risk <= 0:
-        print("⚠️  Invalid risk (<=0); skipping trade.")
+        print("\n⚠️  Invalid risk (<=0); skipping trade.")
         alert_candle = None
         return
     target = entry + RISK_REWARD_RATIO * risk
 
     lots = calculate_lots(entry)
     if lots < 1:
-        print(f"⚠️  Insufficient capital for 1 lot "
+        print(f"\n⚠️  Insufficient capital for 1 lot "
               f"(need ₹{entry * BASE_LOT_SIZE:,.2f}, have ₹{current_balance:,.2f}).")
         alert_candle = None
         return
     qty = lots * BASE_LOT_SIZE
     capital_used = entry * qty
 
-    print("\n🎯 BREAKOUT — LONG ENTRY (on candle close)")
-    print(f"   Alert High: {alert_candle['high']:.2f} | Entry: {entry:.2f}")
+    print("\n\n🎯 BREAKOUT — LONG ENTRY (live tick, candle still running)")
+    print(f"   Alert High: {alert_candle['high']:.2f} | Trigger: {trigger:.2f} | "
+          f"Entry (live): {entry:.2f}")
     print(f"   SL: {sl:.2f} (risk {risk:.2f}) | "
           f"Target: {target:.2f} (1:{RISK_REWARD_RATIO})")
     print(f"   Lots: {lots} | Qty: {qty} | Capital: ₹{capital_used:,.2f} "
@@ -247,7 +259,7 @@ def try_enter_on_candle_close(done):
 
     order_id = place_order(INSTRUMENT_KEY, qty, 1, ORDER_TYPE, entry, PRODUCT_TYPE)
     if not order_id:
-        print("❌ Entry order failed.")
+        print("❌ Entry order failed. Alert discarded.")
         alert_candle = None
         return
 
@@ -260,7 +272,7 @@ def try_enter_on_candle_close(done):
         "shares": qty,
         "capital_used": capital_used,
         "entry_time": now_ist(),
-        "entry_candle_ts": done["timestamp"],
+        "entry_candle_ts": candle_ts,
         "order_id": order_id,
         "paper_trading": PAPER_TRADING,
         "alert_time": alert_candle["timestamp"],
@@ -273,7 +285,7 @@ def try_enter_on_candle_close(done):
     print("✅ LONG position created.")
 
 
-# ================= EXIT (on candle CLOSE) =================
+# ================= EXIT =================
 def close_position(exit_price, reason, now):
     global position, current_balance
 
@@ -304,27 +316,37 @@ def close_position(exit_price, reason, now):
     return True
 
 
-def check_exit_on_candle_close(done):
+def check_exit_on_tick(price):
     """
-      - If candle HIGH >= target  -> exit at target
-      - elif candle LOW  <= SL    -> exit at SL
+    Called on EVERY websocket tick.
+      - price >= target -> exit immediately
+      - price <= SL     -> exit immediately
+    Exit is filled at the live tick price (what a market order would get).
     """
-    if position is None:
-        return
-    t = position
+    global exiting, last_exit_attempt
 
-    exit_price = None
-    reason = None
+    with state_lock:
+        if position is None or exiting:
+            return
 
-    if done["high"] >= t["target_price"]:
-        exit_price = t["target_price"]
-        reason = f"TARGET_HIT (1:{RISK_REWARD_RATIO})"
-    elif done["low"] <= t["sl_price"]:
-        exit_price = t["sl_price"]
-        reason = "SL_HIT (alert LOW)"
+        # after a failed exit order, wait a few seconds before retrying
+        if last_exit_attempt and (time.time() - last_exit_attempt) < EXIT_RETRY_SECONDS:
+            return
 
-    if exit_price is not None:
-        close_position(exit_price, reason, now_ist())
+        t = position
+        if price >= t["target_price"]:
+            reason = f"TARGET_HIT (1:{RISK_REWARD_RATIO})"
+        elif price <= t["sl_price"]:
+            reason = "SL_HIT (alert LOW)"
+        else:
+            return
+
+        exiting = True
+        try:
+            ok = close_position(price, reason, now_ist())
+            last_exit_attempt = 0.0 if ok else time.time()
+        finally:
+            exiting = False
 
 
 # ================= WEBSOCKET CALLBACKS =================
@@ -356,53 +378,63 @@ def onmessage(message):
             now = now_ist()
             candle_ts = candle_start(now)
 
-            # ---------- NEW CANDLE BOUNDARY ----------
-            if current_candle is None or candle_ts != current_candle["timestamp"]:
-                if current_candle is not None:
-                    done = {k: current_candle[k] for k in
-                            ("timestamp", "open", "high", "low", "close", "volume")}
-                    completed_candles.append(done)
-                    print(f"\n📊 Candle {done['timestamp'].strftime('%H:%M')} "
-                          f"O:{done['open']:.2f} H:{done['high']:.2f} "
-                          f"L:{done['low']:.2f} C:{done['close']:.2f}")
+            with state_lock:
+                # ---------- NEW CANDLE BOUNDARY ----------
+                if current_candle is None or candle_ts != current_candle["timestamp"]:
+                    if current_candle is not None:
+                        done = {k: current_candle[k] for k in
+                                ("timestamp", "open", "high", "low", "close", "volume")}
+                        completed_candles.append(done)
+                        print(f"\n📊 Candle {done['timestamp'].strftime('%H:%M')} "
+                              f"O:{done['open']:.2f} H:{done['high']:.2f} "
+                              f"L:{done['low']:.2f} C:{done['close']:.2f}")
 
-                    # 1) EXIT
-                    check_exit_on_candle_close(done)
+                        # Any alert still pending now has had its one candle
+                        # (the immediate next candle) and did not trigger -> expire
+                        if alert_candle is not None:
+                            print("   ⌛ Alert expired (next candle finished without breakout).")
+                            alert_candle = None
 
-                    # 2) ENTRY
-                    try_enter_on_candle_close(done)
+                        # New alert detection on the just-completed candle
+                        if position is None and alert_candle is None:
+                            check_pattern_on_candle(done)
 
-                    # 3) ALERT
-                    if position is None and alert_candle is None:
-                        check_pattern_on_candle(done)
+                    current_candle = {
+                        "timestamp": candle_ts, "open": price, "high": price,
+                        "low": price, "close": price, "volume": 0,
+                    }
 
-                current_candle = {
-                    "timestamp": candle_ts, "open": price, "high": price,
-                    "low": price, "close": price, "volume": 0,
-                }
+                    # A gap (no candle immediately after alert) also expires the alert
+                    if alert_candle is not None and candle_ts != alert_next_candle_ts():
+                        print("   ⌛ Alert expired (no immediate next candle).")
+                        alert_candle = None
+                else:
+                    current_candle["high"] = max(current_candle["high"], price)
+                    current_candle["low"] = min(current_candle["low"], price)
+                    current_candle["close"] = price
+                    current_candle["volume"] += 1
 
-                # A gap (no candle immediately after alert) also expires the alert
-                if alert_candle is not None and candle_ts != alert_next_candle_ts():
-                    print("   ⌛ Alert expired (no immediate next candle).")
-                    alert_candle = None
-            else:
-                current_candle["high"] = max(current_candle["high"], price)
-                current_candle["low"] = min(current_candle["low"], price)
-                current_candle["close"] = price
-                current_candle["volume"] += 1
+                # ---------- TICK-LEVEL ENTRY (breakout of alert high) ----------
+                if alert_candle is not None and position is None:
+                    check_entry_on_tick(price, candle_ts)
 
-            # ---------- STATUS ----------
-            status = f"{now.strftime('%H:%M:%S')} Price: {price:.2f}"
-            if alert_candle:
-                status += f" | Alert H:{alert_candle['high']:.2f} L:{alert_candle['low']:.2f}"
-            if position:
-                status += (f" | LONG @ {position['entry_price']:.2f} "
-                           f"SL {position['sl_price']:.2f} TP {position['target_price']:.2f}")
-            status += f" | Bal ₹{current_balance:,.0f}"
-            if PAPER_TRADING:
-                status += " | [PAPER]"
-            sys.stdout.write(f"\r{status}   ")
-            sys.stdout.flush()
+                # ---------- TICK-LEVEL EXIT (SL / TARGET) ----------
+                if position is not None:
+                    check_exit_on_tick(price)
+
+                # ---------- STATUS ----------
+                status = f"{now.strftime('%H:%M:%S')} Price: {price:.2f}"
+                if alert_candle:
+                    status += (f" | Alert H:{alert_candle['high']:.2f} "
+                               f"L:{alert_candle['low']:.2f}")
+                if position:
+                    status += (f" | LONG @ {position['entry_price']:.2f} "
+                               f"SL {position['sl_price']:.2f} TP {position['target_price']:.2f}")
+                status += f" | Bal ₹{current_balance:,.0f}"
+                if PAPER_TRADING:
+                    status += " | [PAPER]"
+                sys.stdout.write(f"\r{status}   ")
+                sys.stdout.flush()
 
         elif isinstance(message, str) and "pong" not in message:
             print(f"\n📨 {message}")
@@ -424,34 +456,36 @@ def onclose(message):
 @app.route("/fetch_balance", methods=["GET"])
 @cross_origin()
 def fetch_balance():
-    resp = {
-        "balance": current_balance,
-        "paper_trading": PAPER_TRADING,
-        "initial_capital": INITIAL_CAPITAL,
-        "pnl": current_balance - INITIAL_CAPITAL,
-        "position": None,
-    }
-    if position is not None:
-        resp["position"] = {
-            "type": position["type"],
-            "entry_price": position["entry_price"],
-            "sl_price": position["sl_price"],
-            "target_price": position["target_price"],
-            "lots": position["lots"],
-            "shares": position["shares"],
-            "capital_used": position["capital_used"],
-            "entry_time": position["entry_time"].strftime("%Y-%m-%d %H:%M:%S"),
-            "order_id": position["order_id"],
-            "alert_high": position["alert_high"],
-            "alert_low": position["alert_low"],
-            "rr_ratio": position["rr_ratio"],
-            "status": position["status"],
+    with state_lock:
+        resp = {
+            "balance": current_balance,
+            "paper_trading": PAPER_TRADING,
+            "initial_capital": INITIAL_CAPITAL,
+            "pnl": current_balance - INITIAL_CAPITAL,
+            "last_price": last_price,
+            "position": None,
         }
+        if position is not None:
+            resp["position"] = {
+                "type": position["type"],
+                "entry_price": position["entry_price"],
+                "sl_price": position["sl_price"],
+                "target_price": position["target_price"],
+                "lots": position["lots"],
+                "shares": position["shares"],
+                "capital_used": position["capital_used"],
+                "entry_time": position["entry_time"].strftime("%Y-%m-%d %H:%M:%S"),
+                "order_id": position["order_id"],
+                "alert_high": position["alert_high"],
+                "alert_low": position["alert_low"],
+                "rr_ratio": position["rr_ratio"],
+                "status": position["status"],
+            }
     return jsonify(resp)
 
 
 def run_flask():
-    app.run(host="0.0.0.0", port=5000, threaded=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=5002, threaded=True, use_reloader=False)
 
 
 # ================= RESULTS =================
@@ -514,8 +548,9 @@ def save_results():
 def start_live_trading():
     global fyers_ws, fyers_auth
 
-    if not FYERS_ACCESS_TOKEN:
-        print("❌ FYERS_ACCESS_TOKEN not set. Run: export FYERS_ACCESS_TOKEN='your_token'")
+    if not FYERS_ACCESS_TOKEN or not FYERS_CLIENT_ID:
+        print("❌ FYERS_CLIENT_ID / FYERS_ACCESS_TOKEN not set.\n"
+              "   Run: export FYERS_CLIENT_ID='XXXX-100'; export FYERS_ACCESS_TOKEN='your_token'")
         return
 
     fyers_auth = fyersModel.FyersModel(
@@ -524,15 +559,16 @@ def start_live_trading():
     )
 
     print("\n" + "=" * 80)
-    print("📊 FLYING CANDLE STRATEGY — BULLISH ONLY (candle-close logic, no time limits)")
+    print("📊 FLYING CANDLE STRATEGY — BULLISH ONLY")
     print("🔵 PAPER TRADING" if PAPER_TRADING else "🔴 REAL TRADING")
     print("=" * 80)
     print(f"  Timeframe: {TIMEFRAME_MINUTES}-minute candles")
     print("  1) Alert: last CLOSED candle GREEN, high < EMA5")
-    print(f"  2) Entry: next CLOSED candle high breaks alert high → LONG @ alert_high + {BREAKOUT_BUFFER}")
+    print(f"  2) Entry: LIVE TICK breaks alert high (+{BREAKOUT_BUFFER}) during the immediate "
+          f"next candle → LONG instantly (no waiting for candle close)")
     print("  3) SL   : alert candle LOW")
     print(f"  4) Target: entry + {RISK_REWARD_RATIO} × (entry − SL)  [1:{RISK_REWARD_RATIO}]")
-    print("  5) Exits checked on candle close")
+    print("  5) Exits: checked on EVERY websocket tick (live price hits SL / target)")
     print("  6) No session/entry/square-off time limits — stop with Ctrl+C")
     print(f"  7) Capital ₹{INITIAL_CAPITAL:,} | Lot size {BASE_LOT_SIZE} | whole lots only")
     print("=" * 80)
@@ -591,8 +627,17 @@ if __name__ == "__main__":
         # Start Flask in a background daemon thread
         flask_thread = threading.Thread(target=run_flask, daemon=True)
         flask_thread.start()
-        print("🌐 Flask running on http://0.0.0.0:5000/fetch_balance")
+        print("🌐 Flask running on http://0.0.0.0:5002/fetch_balance")
         # Start trading (blocks the main thread)
         start_live_trading()
     else:
         print("Cancelled.")
+
+#Timeframe: 5-minute candles
+#  1) Alert: last CLOSED candle GREEN, high < EMA5
+# 2) Entry: LIVE TICK breaks alert high (+0.05) during the immediate next candle → LONG instantly (no waiting for candle close)
+# 3) SL   : alert candle LOW
+# 4) Target: entry + 3 × (entry − SL)  [1:3]
+# 5) Exits: checked on EVERY websocket tick (live price hits SL / target)
+# 6) No session/entry/square-off time limits — stop with Ctrl+C
+# 7) Capital ₹100,000 | Lot size 10 | whole lots only
